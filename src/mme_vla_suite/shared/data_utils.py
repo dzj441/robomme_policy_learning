@@ -21,6 +21,15 @@ def right_padding_token_emb(
     mask, # (l)
     max_size: int):
     if sampled_img_emb.shape[0] < max_size:
+        # The padding must carry the source dtype. np.zeros defaults to float64,
+        # and concatenating that onto the cached bfloat16 embeddings promotes the
+        # whole array: 2 MB per sample becomes 8 MB. Only the opening ~32 steps of
+        # an episode are short enough to pad, about 4% of samples, but one such
+        # sample promotes its entire batch, so ~93% of batches were being shipped
+        # through IPC and on to the devices at 706 MB instead of 225 MB.
+        # The values are zeros and masked out either way, and bfloat16 -> float32
+        # is exact whether or not it detours through float64, so this changes
+        # throughput and nothing else.
         sampled_img_emb = np.concatenate(
             [
                 sampled_img_emb,
@@ -28,7 +37,8 @@ def right_padding_token_emb(
                     (
                         max_size - sampled_img_emb.shape[0],
                         *sampled_img_emb.shape[1:],
-                    )
+                    ),
+                    dtype=sampled_img_emb.dtype,
                 ),
             ],
             axis=0,
@@ -40,7 +50,8 @@ def right_padding_token_emb(
                     (
                         max_size - sampled_pos_emb.shape[0],
                         *sampled_pos_emb.shape[1:],
-                    )
+                    ),
+                    dtype=sampled_pos_emb.dtype,
                 ),
             ],
             axis=0,
@@ -52,7 +63,8 @@ def right_padding_token_emb(
                     (
                         max_size - sampled_state_emb.shape[0],
                         *sampled_state_emb.shape[1:],
-                    )
+                    ),
+                    dtype=sampled_state_emb.dtype,
                 ),
             ],
             axis=0,
