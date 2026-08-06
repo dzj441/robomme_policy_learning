@@ -24,7 +24,10 @@ def create_trained_policy(
     sample_kwargs: dict[str, Any] | None = None,
     default_prompt: str | None = None,
     norm_stats: dict[str, transforms.NormStats] | None = None,
-) -> _policy.MME_VLA_Policy:
+    stateless: bool = False,
+    model_fingerprint: str | None = None,
+) -> Any:
+    checkpoint_dir = pathlib.Path(checkpoint_dir)
     
     repack_transforms = repack_transforms or transforms.Group()
     
@@ -39,7 +42,11 @@ def create_trained_policy(
         print(f" == You are using {train_config.model.history_config}, changing to {history_config} ==")
         train_config = dataclasses.replace(
             train_config, 
-            model=dataclasses.replace(train_config.model, history_config=history_config, use_history=history_config is not None)
+            model=dataclasses.replace(
+                train_config.model,
+                history_config=history_config,
+                use_history=history_config is not None,
+            ),
         )
     
 
@@ -55,8 +62,7 @@ def create_trained_policy(
     print("Training config: ", train_config)
     print("Data config: ", data_config)
 
-    return _policy.MME_VLA_Policy(
-        model,
+    policy_kwargs = dict(
         seed=seed,
         transforms=[
             *repack_transforms.inputs,
@@ -74,5 +80,18 @@ def create_trained_policy(
         sample_kwargs=sample_kwargs,
         metadata=train_config.policy_metadata,
         norm_stats=norm_stats,
-        use_quantiles=data_config.use_quantile_norm
+        use_quantiles=data_config.use_quantile_norm,
     )
+
+    if stateless:
+        if model_fingerprint is None:
+            raise ValueError("model_fingerprint is required for stateless serving")
+        from mme_vla_suite.policies.stateless_policy import StatelessMMEVLAPolicy
+
+        return StatelessMMEVLAPolicy(
+            model,
+            model_fingerprint=model_fingerprint,
+            **policy_kwargs,
+        )
+
+    return _policy.MME_VLA_Policy(model, **policy_kwargs)

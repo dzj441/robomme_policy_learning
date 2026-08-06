@@ -1,12 +1,15 @@
 import dataclasses
 import enum
+import hashlib
 import logging
 import socket
+from typing import Literal
 
 import tyro
 
 from mme_vla_suite.policies import policy as _policy
 from mme_vla_suite.policies import policy_config as _policy_config
+from mme_vla_suite.serving import stateless_batched_websocket_server
 from mme_vla_suite.serving import websocket_policy_server
 from mme_vla_suite.training import config as _config
 
@@ -17,6 +20,7 @@ class EnvMode(enum.Enum):
     """Supported environments."""
 
     HISTORY_BENCH = "history_bench"
+
 
 @dataclasses.dataclass
 class Checkpoint:
@@ -53,6 +57,12 @@ class Args:
     record: bool = False
     seed: int = 42
 
+    serving_mode: Literal["legacy", "stateless-batched"] = "legacy"
+    max_batch_size: int = 2
+    max_wait_ms: float = 15.0
+    max_queue_size: int = 256
+    batch_buckets: tuple[int, ...] = (1, 2, 4)
+
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
 
@@ -75,15 +85,42 @@ def create_default_policy(env: EnvMode, *, default_prompt: str | None = None) ->
     raise ValueError(f"Unsupported environment mode: {env}")
 
 
-def create_policy(args: Args) -> _policy.MME_VLA_Policy:
+def _checkpoint_fingerprint(checkpoint: Checkpoint, seed: int) -> str:
+    checkpoint_dir = checkpoint.dir.resolve()
+    history_path = checkpoint_dir.parent / "history_config.txt"
+    history_config = history_path.read_text() if history_path.exists() else ""
+    payload = "\n".join(
+        [
+            "robomme-stateless-protocol-v2",
+            checkpoint.config,
+            str(checkpoint_dir),
+            history_config,
+            str(seed),
+        ]
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def create_policy(args: Args):
     """Create a policy from the given arguments."""
     match args.policy:
         case Checkpoint():
+            stateless = args.serving_mode == "stateless-batched"
             return _policy_config.create_trained_policy(
                 _config.get_config(args.policy.config), args.policy.dir, default_prompt=args.default_prompt,
                 seed=args.seed,
+                stateless=stateless,
+                model_fingerprint=(
+                    _checkpoint_fingerprint(args.policy, args.seed)
+                    if stateless
+                    else None
+                ),
             )
         case Default():
+            if args.serving_mode == "stateless-batched":
+                raise ValueError(
+                    "stateless-batched serving requires an explicit checkpoint"
+                )
             return create_default_policy(args.env, default_prompt=args.default_prompt)
 
 
@@ -95,12 +132,23 @@ def main(args: Args) -> None:
     local_ip = socket.gethostbyname(hostname)
     logging.info("Creating server (host: %s, ip: %s)", hostname, local_ip)
 
-    server = websocket_policy_server.WebsocketPolicyServer(
-        policy=policy,
-        host="0.0.0.0",
-        port=args.port,
-        metadata=policy_metadata,
-    )
+    if args.serving_mode == "stateless-batched":
+        server = stateless_batched_websocket_server.StatelessBatchedWebsocketPolicyServer(
+            policy=policy,
+            host="0.0.0.0",
+            port=args.port,
+            max_batch_size=args.max_batch_size,
+            max_wait_ms=args.max_wait_ms,
+            max_queue_size=args.max_queue_size,
+            batch_buckets=args.batch_buckets,
+        )
+    else:
+        server = websocket_policy_server.WebsocketPolicyServer(
+            policy=policy,
+            host="0.0.0.0",
+            port=args.port,
+            metadata=policy_metadata,
+        )
     server.serve_forever()
 
 

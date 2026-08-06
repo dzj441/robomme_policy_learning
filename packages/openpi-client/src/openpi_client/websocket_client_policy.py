@@ -56,6 +56,9 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
     def reset(self) -> None:
         pass
 
+    def close(self) -> None:
+        self._ws.close()
+
 class MMEVLAWebsocketClientPolicy(WebsocketClientPolicy):
     """ add reset method to the base policy"""
     

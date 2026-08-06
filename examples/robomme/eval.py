@@ -9,6 +9,7 @@ from typing import Optional, Any, Tuple
 import numpy as np
 
 from openpi_client import websocket_client_policy as _websocket_client_policy
+from openpi_client.stateless_mme_client_policy import StatelessMMEWebsocketClientPolicy
 from utils import (
     pack_buffer,
     check_args,
@@ -35,6 +36,7 @@ class Args:
 
     obs_horizon: int = 16
     max_steps: int = 1300
+    num_episodes: int = 50
     save_dir: str = "runs/evaluation"
     overwrite: bool = False
 
@@ -42,6 +44,7 @@ class Args:
     policy_name: str = "dummy_test"
     model_seed: int = 42
     model_ckpt_id: int = 80000
+    serving_mode: str = "legacy"
 
     # task control
     re_eval_tasks: str = "" # tasks split by comma
@@ -75,9 +78,18 @@ class EpisodeEvaluator:
         subgoal_predictor: SubgoalPredictorBase,
         video_save_dir: Path,
     ) -> str:
-        client = _websocket_client_policy.MMEVLAWebsocketClientPolicy(
-            self.args.host, self.args.port
-        )
+        if self.args.serving_mode == "stateless-batched":
+            client = StatelessMMEWebsocketClientPolicy(
+                self.args.host, self.args.port
+            )
+        elif self.args.serving_mode == "legacy":
+            client = _websocket_client_policy.MMEVLAWebsocketClientPolicy(
+                self.args.host, self.args.port
+            )
+        else:
+            raise ValueError(
+                f"unsupported serving mode: {self.args.serving_mode}"
+            )
         resp = client.reset()
         while not resp.get("reset_finished", False):
             time.sleep(0.1)
@@ -140,6 +152,8 @@ class EpisodeEvaluator:
 
             if stop_flag:
                 break
+
+        client.close()
 
         if success_flag == "unknown":
             return "unknown"
@@ -307,7 +321,7 @@ def evaluate(args: Args):
                 log_dict[task_name] = {}
 
             env_runner = EnvRunner(task_name, video_save_dir, max_steps=args.max_steps)
-            num_episodes = env_runner.num_episodes
+            num_episodes = min(env_runner.num_episodes, args.num_episodes)
 
             success_flag = "unknown"
 
