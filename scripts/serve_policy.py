@@ -62,6 +62,9 @@ class Args:
     max_wait_ms: float = 100.0
     max_queue_size: int = 256
     batch_buckets: tuple[int, ...] = (1, 2, 4)
+    encode_max_batch_size: int = 1
+    encode_max_wait_ms: float = 0.0
+    encode_max_total_frames: int = 128
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
@@ -141,6 +144,9 @@ def main(args: Args) -> None:
             max_wait_ms=args.max_wait_ms,
             max_queue_size=args.max_queue_size,
             batch_buckets=args.batch_buckets,
+            encode_max_batch_size=args.encode_max_batch_size,
+            encode_max_wait_ms=args.encode_max_wait_ms,
+            encode_max_total_frames=args.encode_max_total_frames,
         )
     else:
         server = websocket_policy_server.WebsocketPolicyServer(

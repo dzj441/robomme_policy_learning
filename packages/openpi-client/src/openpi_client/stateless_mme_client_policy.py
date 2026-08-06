@@ -13,8 +13,24 @@ from openpi_client.websocket_client_policy import WebsocketClientPolicy
 PROTOCOL_VERSION = 2
 
 
+def select_history_indices(
+    frame_count: int,
+    max_history_frames: int,
+) -> np.ndarray:
+    if frame_count < 1:
+        raise ValueError("cannot infer without encoded history")
+    if frame_count < max_history_frames:
+        return np.arange(frame_count, dtype=np.int32)
+    return np.linspace(
+        0,
+        frame_count - 1,
+        max_history_frames,
+        dtype=np.int32,
+    )
+
+
 def build_memory_packet(
-    history_image_emb: list[np.ndarray],
+    history_image_emb: list[np.ndarray | None],
     history_state: list[np.ndarray],
     history_step_indices: list[int],
     *,
@@ -22,24 +38,17 @@ def build_memory_packet(
 ) -> dict[str, np.ndarray]:
     """Select legacy linspace frames and right-pad a fixed-size packet."""
     frame_count = len(history_image_emb)
-    if frame_count == 0:
-        raise ValueError("cannot infer without encoded history")
     if not (
         frame_count == len(history_state) == len(history_step_indices)
     ):
         raise ValueError("history image, state, and index lengths differ")
 
-    if frame_count < max_history_frames:
-        selected = np.arange(frame_count, dtype=np.int32)
-    else:
-        selected = np.linspace(
-            0,
-            frame_count - 1,
-            max_history_frames,
-            dtype=np.int32,
-        )
+    selected = select_history_indices(frame_count, max_history_frames)
+    selected_embeddings = [history_image_emb[index] for index in selected]
+    if any(embedding is None for embedding in selected_embeddings):
+        raise ValueError("selected history contains an unencoded frame")
 
-    first_image = np.asarray(history_image_emb[0])
+    first_image = np.asarray(selected_embeddings[0])
     first_state = np.asarray(history_state[0])
     image_emb = np.zeros(
         (max_history_frames, *first_image.shape), dtype=first_image.dtype
@@ -51,9 +60,7 @@ def build_memory_packet(
     frame_mask = np.zeros((max_history_frames,), dtype=np.bool_)
 
     valid_count = selected.shape[0]
-    image_emb[:valid_count] = np.stack(
-        [history_image_emb[index] for index in selected], axis=0
-    )
+    image_emb[:valid_count] = np.stack(selected_embeddings, axis=0)
     state[:valid_count] = np.stack(
         [history_state[index] for index in selected], axis=0
     )
@@ -77,6 +84,8 @@ class StatelessMMEWebsocketClientPolicy(WebsocketClientPolicy):
         host: str = "0.0.0.0",
         port: int | None = None,
         api_key: str | None = None,
+        lazy_history_encode: bool = False,
+        history_transport_dtype: str = "float32",
     ) -> None:
         super().__init__(host=host, port=port, api_key=api_key)
         metadata = self.get_server_metadata()
@@ -88,9 +97,21 @@ class StatelessMMEWebsocketClientPolicy(WebsocketClientPolicy):
         self._model_fingerprint = metadata["model_fingerprint"]
         self._max_history_frames = int(metadata["max_history_frames"])
         self._max_encode_frames = int(metadata["max_encode_frames"])
+        self._encode_frame_buckets = tuple(
+            int(bucket)
+            for bucket in metadata.get(
+                "encode_frame_buckets", (1, 16, 32, 64, 128)
+            )
+        )
         self._tokens_per_frame = int(metadata["tokens_per_frame"])
         self._memory_image_dim = int(metadata["memory_image_dim"])
         self._state_dim = int(metadata["state_dim"])
+        self._lazy_history_encode = lazy_history_encode
+        if history_transport_dtype not in ("float16", "float32"):
+            raise ValueError(
+                "history_transport_dtype must be 'float16' or 'float32'"
+            )
+        self._history_transport_dtype = np.dtype(history_transport_dtype)
         self.reset()
 
     @staticmethod
@@ -114,26 +135,16 @@ class StatelessMMEWebsocketClientPolicy(WebsocketClientPolicy):
         return decoded
 
     def reset(self) -> dict[str, Any]:
-        self._history_image_emb: list[np.ndarray] = []
+        self._history_images: list[np.ndarray | None] = []
+        self._history_image_emb: list[np.ndarray | None] = []
         self._history_state: list[np.ndarray] = []
         self._history_step_indices: list[int] = []
         self._next_step_index = 0
         self._inference_index = 0
         return {"reset_finished": True, "reset_time_ms": 0.0}
 
-    def add_buffer(self, buffer: dict[str, Any]) -> dict[str, Any]:
-        images = np.asarray(buffer["images"])
-        states = np.asarray(buffer["state"], dtype=np.float32)
-        if images.ndim != 5 or images.shape[1] != 1 or images.shape[-1] != 3:
-            raise ValueError("buffer images must have shape (T,1,H,W,3)")
-        if images.dtype != np.uint8:
-            raise ValueError("buffer images must be uint8")
-        if states.shape != (images.shape[0], self._state_dim):
-            raise ValueError(
-                f"buffer state must have shape (T,{self._state_dim})"
-            )
-
-        start_time = time.monotonic()
+    def _encode_images(self, images: np.ndarray) -> tuple[np.ndarray, float]:
+        encoded_chunks = []
         encode_time_ms = 0.0
         for start in range(0, images.shape[0], self._max_encode_frames):
             stop = min(start + self._max_encode_frames, images.shape[0])
@@ -143,11 +154,14 @@ class StatelessMMEWebsocketClientPolicy(WebsocketClientPolicy):
                 "request_id": self._request_id(),
                 "images": images[start:stop],
                 "model_fingerprint": self._model_fingerprint,
+                "image_emb_dtype": self._history_transport_dtype.name,
             }
             response = self._exchange(request)
             if response.get("model_fingerprint") != self._model_fingerprint:
                 raise RuntimeError("encode response model_fingerprint mismatch")
-            encoded = np.asarray(response["image_emb"], dtype=np.float32)
+            encoded = np.asarray(
+                response["image_emb"], dtype=self._history_transport_dtype
+            )
             expected_shape = (
                 stop - start,
                 1,
@@ -158,19 +172,100 @@ class StatelessMMEWebsocketClientPolicy(WebsocketClientPolicy):
                 raise RuntimeError(
                     f"encode response shape {encoded.shape} != {expected_shape}"
                 )
-
-            self._history_image_emb.extend(
-                np.array(frame, dtype=np.float32, copy=True) for frame in encoded
-            )
-            self._history_state.extend(
-                np.array(frame, dtype=np.float32, copy=True)
-                for frame in states[start:stop]
-            )
-            self._history_step_indices.extend(
-                range(self._next_step_index, self._next_step_index + stop - start)
-            )
-            self._next_step_index += stop - start
+            encoded_chunks.append(encoded)
             encode_time_ms += float(response.get("encode_time_ms", 0.0))
+        return np.concatenate(encoded_chunks, axis=0), encode_time_ms
+
+    def _encode_selected_history(self) -> tuple[int, float]:
+        frame_count = len(self._history_image_emb)
+        selected = select_history_indices(
+            frame_count, self._max_history_frames
+        )
+        missing = [
+            int(index)
+            for index in selected
+            if self._history_image_emb[index] is None
+        ]
+        if not missing:
+            return 0, 0.0
+
+        # The server pads to one of these frame buckets. Fill otherwise wasted
+        # slots with frames likely to be selected over the next few 16-action
+        # chunks, caching their embeddings at no additional model cost.
+        target_count = next(
+            bucket
+            for bucket in self._encode_frame_buckets
+            if len(missing) <= bucket
+        )
+        chosen = set(missing)
+        for lookahead in range(1, 9):
+            future_selected = select_history_indices(
+                frame_count + 16 * lookahead,
+                self._max_history_frames,
+            )
+            for index in future_selected:
+                index = int(index)
+                if (
+                    index < frame_count
+                    and self._history_image_emb[index] is None
+                ):
+                    chosen.add(index)
+                if len(chosen) >= target_count:
+                    break
+            if len(chosen) >= target_count:
+                break
+        missing = sorted(chosen)
+
+        images = np.stack(
+            [self._history_images[index] for index in missing], axis=0
+        )
+        encoded, encode_time_ms = self._encode_images(images)
+        for index, embedding in zip(missing, encoded, strict=True):
+            self._history_image_emb[index] = np.array(
+                embedding, dtype=self._history_transport_dtype, copy=True
+            )
+            # Once cached, the raw frame is no longer needed.
+            self._history_images[index] = None
+        return len(missing), encode_time_ms
+
+    def add_buffer(self, buffer: dict[str, Any]) -> dict[str, Any]:
+        images = np.asarray(buffer["images"])
+        states = np.asarray(buffer["state"], dtype=np.float32)
+        if images.ndim != 5 or images.shape[1] != 1 or images.shape[-1] != 3:
+            raise ValueError("buffer images must have shape (T,1,H,W,3)")
+        if images.dtype != np.uint8:
+            raise ValueError("buffer images must be uint8")
+        if images.shape[0] < 1:
+            raise ValueError("buffer must contain at least one frame")
+        if states.shape != (images.shape[0], self._state_dim):
+            raise ValueError(
+                f"buffer state must have shape (T,{self._state_dim})"
+            )
+
+        start_time = time.monotonic()
+        if self._lazy_history_encode:
+            self._history_images.extend(
+                np.array(frame, dtype=np.uint8, copy=True) for frame in images
+            )
+            self._history_image_emb.extend([None] * images.shape[0])
+            encode_time_ms = 0.0
+        else:
+            encoded, encode_time_ms = self._encode_images(images)
+            self._history_images.extend([None] * images.shape[0])
+            self._history_image_emb.extend(
+                np.array(
+                    frame, dtype=self._history_transport_dtype, copy=True
+                )
+                for frame in encoded
+            )
+
+        self._history_state.extend(
+            np.array(frame, dtype=np.float32, copy=True) for frame in states
+        )
+        self._history_step_indices.extend(
+            range(self._next_step_index, self._next_step_index + images.shape[0])
+        )
+        self._next_step_index += images.shape[0]
 
         return {
             "add_buffer_finished": True,
@@ -180,6 +275,12 @@ class StatelessMMEWebsocketClientPolicy(WebsocketClientPolicy):
         }
 
     def infer(self, obs: dict[str, Any]) -> dict[str, Any]:
+        lazy_encoded_frames = 0
+        lazy_encode_time_ms = 0.0
+        if self._lazy_history_encode:
+            lazy_encoded_frames, lazy_encode_time_ms = (
+                self._encode_selected_history()
+            )
         memory = build_memory_packet(
             self._history_image_emb,
             self._history_state,
@@ -211,4 +312,6 @@ class StatelessMMEWebsocketClientPolicy(WebsocketClientPolicy):
 
         response = self._exchange(request)
         self._inference_index += 1
+        response["lazy_encoded_frames"] = lazy_encoded_frames
+        response["lazy_encode_time_ms"] = lazy_encode_time_ms
         return response

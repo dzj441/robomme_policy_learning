@@ -21,6 +21,7 @@ from mme_vla_suite.shared.posemb_3d import PosEmb3D
 
 
 PROTOCOL_VERSION = 2
+ENCODE_FRAME_BUCKETS = (1, 16, 32, 64, 128)
 
 
 class StatelessProtocolError(ValueError):
@@ -124,6 +125,7 @@ class StatelessMMEVLAPolicy:
             "state_dim": self.config.memory_feature.state.input_dim,
             "max_position_steps": max_position_steps,
             "max_encode_frames": max_encode_frames,
+            "encode_frame_buckets": ENCODE_FRAME_BUCKETS,
             "max_inferences_per_episode": max_inferences_per_episode,
         }
 
@@ -166,7 +168,7 @@ class StatelessMMEVLAPolicy:
 
     @staticmethod
     def _encode_bucket_size(frame_count: int) -> int:
-        for bucket in (1, 16, 32, 64, 128):
+        for bucket in ENCODE_FRAME_BUCKETS:
             if frame_count <= bucket:
                 return bucket
         raise StatelessProtocolError("encode request contains more than 128 frames")

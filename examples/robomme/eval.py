@@ -45,6 +45,11 @@ class Args:
     model_seed: int = 42
     model_ckpt_id: int = 80000
     serving_mode: str = "legacy"
+    video_mode: str = "save"
+    lazy_history_encode: bool = False
+    history_transport_dtype: str = "float32"
+    work_queue_dir: str = ""
+    worker_id: int = -1
 
     # task control
     re_eval_tasks: str = "" # tasks split by comma
@@ -80,7 +85,10 @@ class EpisodeEvaluator:
     ) -> str:
         if self.args.serving_mode == "stateless-batched":
             client = StatelessMMEWebsocketClientPolicy(
-                self.args.host, self.args.port
+                self.args.host,
+                self.args.port,
+                lazy_history_encode=self.args.lazy_history_encode,
+                history_transport_dtype=self.args.history_transport_dtype,
             )
         elif self.args.serving_mode == "legacy":
             client = _websocket_client_policy.MMEVLAWebsocketClientPolicy(
@@ -142,13 +150,14 @@ class EpisodeEvaluator:
             img, wrist_img, robot_state = obs
 
             epstate.add_observation(img, wrist_img, robot_state)
-            recorder.record(
-                image=img.copy(),
-                wrist_image=wrist_img.copy(),
-                state=robot_state.copy(),
-                action=action.copy(),
-                subgoal=subgoal,
-            )
+            if recorder is not None:
+                recorder.record(
+                    image=img.copy(),
+                    wrist_image=wrist_img.copy(),
+                    state=robot_state.copy(),
+                    action=action.copy(),
+                    subgoal=subgoal,
+                )
 
             if stop_flag:
                 break
@@ -159,7 +168,8 @@ class EpisodeEvaluator:
             return "unknown"
 
         video_filename = f"{env_runner.env_id}_ep{env_runner.episode_id}_{success_flag}_{task_goal}_{env_runner.difficulty}.mp4"
-        recorder.save_video(video_filename)
+        if recorder is not None:
+            recorder.save_video(video_filename)
 
         subgoal_predictor.end_episode(epstate, success_flag)
         return success_flag
@@ -170,11 +180,15 @@ class EpisodeEvaluator:
         env_runner: EnvRunner,
         epstate: EpisodeState,
         video_save_dir: Path,
-    ) -> Tuple[str, RolloutRecorder]:
+    ) -> Tuple[str, Optional[RolloutRecorder]]:
         pre_traj = env_runner.get_init_obs()
         task_goal = pre_traj["task_goal"]
 
-        recorder = RolloutRecorder(video_save_dir, task_goal, fps=30)
+        recorder = (
+            RolloutRecorder(video_save_dir, task_goal, fps=30)
+            if self.args.video_mode == "save"
+            else None
+        )
 
         print(f"task_goal: {task_goal}")
 
@@ -183,13 +197,14 @@ class EpisodeEvaluator:
         epstate.state_buffer.extend(pre_traj["states"])
 
         for i in range(len(pre_traj["images"])):
-            recorder.record(
-                image=pre_traj["images"][i].copy(),
-                wrist_image=pre_traj["wrist_images"][i].copy(),
-                state=pre_traj["states"][i].copy(),
-                is_video_demo=env_runner.env_id in TASK_WITH_VIDEO_DEMO and i < len(pre_traj["images"]) - 1,
-                subgoal=None if self.args.subgoal_type is None else "[initializing...]",
-            )
+            if recorder is not None:
+                recorder.record(
+                    image=pre_traj["images"][i].copy(),
+                    wrist_image=pre_traj["wrist_images"][i].copy(),
+                    state=pre_traj["states"][i].copy(),
+                    is_video_demo=env_runner.env_id in TASK_WITH_VIDEO_DEMO and i < len(pre_traj["images"]) - 1,
+                    subgoal=None if self.args.subgoal_type is None else "[initializing...]",
+                )
 
         epstate.exec_start_idx = len(epstate.image_buffer) - 1
         print(f"exec_start_idx: {epstate.exec_start_idx}")
@@ -293,6 +308,124 @@ def setup_log_dict(save_dir: Path, args: Args) -> dict:
     return log_dict
 
 
+def claim_episode(work_queue_dir: Path, worker_id: int) -> tuple[Path, dict] | None:
+    """Atomically claim an owned episode, then steal after the local tail."""
+    pending_dir = work_queue_dir / "pending"
+    running_dir = work_queue_dir / "running"
+
+    own_dir = pending_dir / f"worker{worker_id:03d}"
+    if own_dir.is_dir():
+        steal_dirs = sorted(pending_dir.glob("worker*"))
+        offset = worker_id % len(steal_dirs)
+        claim_dirs = [own_dir] + steal_dirs[offset:] + steal_dirs[:offset]
+    else:
+        claim_dirs = [pending_dir]
+
+    seen_dirs = set()
+    for claim_dir in claim_dirs:
+        if claim_dir in seen_dirs:
+            continue
+        seen_dirs.add(claim_dir)
+        for pending_path in sorted(claim_dir.glob("*.json")):
+            running_path = running_dir / (
+                f"worker{worker_id:03d}_pid{os.getpid()}__{pending_path.name}"
+            )
+            try:
+                os.replace(pending_path, running_path)
+            except FileNotFoundError:
+                # Another evaluator won this claim between glob() and rename().
+                continue
+            return running_path, json.loads(running_path.read_text())
+    return None
+
+
+def finish_episode_claim(work_queue_dir: Path, running_path: Path) -> None:
+    job_name = running_path.name.split("__", 1)[-1]
+    os.replace(running_path, work_queue_dir / "done" / job_name)
+
+
+def write_progress(save_dir: Path, log_dict: dict) -> None:
+    progress_path = save_dir / "progress.json"
+    temporary_path = progress_path.with_suffix(".json.tmp")
+    temporary_path.write_text(json.dumps(log_dict, indent=2))
+    os.replace(temporary_path, progress_path)
+
+
+def evaluate_work_queue(
+    args: Args,
+    save_dir: Path,
+    video_save_dir: Path,
+    log_dict: dict,
+) -> None:
+    """Drain a shared atomic episode queue with one persistent evaluator."""
+    work_queue_dir = Path(args.work_queue_dir)
+    subgoal_predictor = build_subgoal_predictor(args, save_dir)
+    evaluator = EpisodeEvaluator(args, save_dir)
+    env_runners: dict[str, EnvRunner] = {}
+    timing_path = save_dir / "episode_timings.jsonl"
+
+    while (claim := claim_episode(work_queue_dir, args.worker_id)) is not None:
+        running_path, job = claim
+        task_name = str(job["task"])
+        episode_id = int(job["episode_id"])
+        log_dict.setdefault(task_name, {})
+
+        started = time.monotonic()
+        success_flag = "unknown"
+        env_runner = env_runners.get(task_name)
+        if env_runner is None:
+            env_runner = EnvRunner(
+                task_name, video_save_dir, max_steps=args.max_steps
+            )
+            env_runners[task_name] = env_runner
+
+        try:
+            env_runner.make_env(episode_id)
+            print(
+                f"\n[robomme] worker {args.worker_id} claimed "
+                f"{task_name} episode {episode_id}"
+            )
+            success_flag = evaluator.eval_each_episode(
+                env_runner, subgoal_predictor, video_save_dir
+            )
+            log_dict[task_name][str(episode_id)] = (
+                "error" if success_flag == "unknown"
+                else success_flag == "success"
+            )
+        except Exception as exc:
+            print(
+                f"Error evaluating episode {episode_id} for task "
+                f"{task_name}: {exc}"
+            )
+            log_dict[task_name][str(episode_id)] = "error"
+        finally:
+            env_runner.close_env()
+
+        write_progress(save_dir, log_dict)
+        elapsed = time.monotonic() - started
+        with timing_path.open("a") as timing_file:
+            timing_file.write(json.dumps({
+                "task": task_name,
+                "episode_id": episode_id,
+                "seconds": elapsed,
+                "success_flag": success_flag,
+                "estimated_weight": job.get("weight"),
+            }) + "\n")
+        finish_episode_claim(work_queue_dir, running_path)
+
+    final_rates = {
+        task: sum(value is True for value in episodes.values()) / len(episodes)
+        for task, episodes in log_dict.items()
+        if episodes
+    }
+    (save_dir / "log.json").write_text(json.dumps({
+        "success_rate": final_rates,
+        "total_success_rate": (
+            sum(final_rates.values()) / len(final_rates) if final_rates else 0.0
+        ),
+    }, indent=2))
+
+
 def evaluate(args: Args):
     """Main evaluation function."""
     check_args(args)
@@ -301,6 +434,10 @@ def evaluate(args: Args):
     video_save_dir = save_dir / "videos"
 
     log_dict = setup_log_dict(save_dir, args)
+
+    if args.work_queue_dir:
+        evaluate_work_queue(args, save_dir, video_save_dir, log_dict)
+        return
 
     if args.only_tasks:
         task_names = args.only_tasks.split(",")

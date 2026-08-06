@@ -4,10 +4,10 @@ import asyncio
 import concurrent.futures
 import http
 import logging
-import time
 import traceback
 from typing import Any
 
+import numpy as np
 from openpi_client import msgpack_numpy
 import websockets
 import websockets.asyncio.server as _server
@@ -15,6 +15,7 @@ import websockets.asyncio.server as _server
 from mme_vla_suite.policies.stateless_policy import PROTOCOL_VERSION
 from mme_vla_suite.policies.stateless_policy import StatelessMMEVLAPolicy
 from mme_vla_suite.serving.dynamic_batcher import DynamicBatcher
+from mme_vla_suite.serving.dynamic_encode_batcher import DynamicEncodeBatcher
 
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,9 @@ class StatelessBatchedWebsocketPolicyServer:
         max_wait_ms: float = 15.0,
         max_queue_size: int = 256,
         batch_buckets: tuple[int, ...] = (1, 2, 4),
+        encode_max_batch_size: int = 1,
+        encode_max_wait_ms: float = 0.0,
+        encode_max_total_frames: int = 128,
     ) -> None:
         self._policy = policy
         self._host = host
@@ -41,8 +45,12 @@ class StatelessBatchedWebsocketPolicyServer:
         self._max_wait_ms = max_wait_ms
         self._max_queue_size = max_queue_size
         self._batch_buckets = batch_buckets
+        self._encode_max_batch_size = encode_max_batch_size
+        self._encode_max_wait_ms = encode_max_wait_ms
+        self._encode_max_total_frames = encode_max_total_frames
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._batcher: DynamicBatcher | None = None
+        self._encode_batcher: DynamicEncodeBatcher | None = None
         logging.getLogger("websockets.server").setLevel(logging.INFO)
 
     def serve_forever(self) -> None:
@@ -53,6 +61,7 @@ class StatelessBatchedWebsocketPolicyServer:
             max_workers=1,
             thread_name_prefix="mme-jax",
         )
+        execution_lock = asyncio.Lock()
         self._batcher = DynamicBatcher(
             self._policy.infer_batch,
             self._executor,
@@ -60,14 +69,27 @@ class StatelessBatchedWebsocketPolicyServer:
             max_wait_ms=self._max_wait_ms,
             max_queue_size=self._max_queue_size,
             batch_buckets=self._batch_buckets,
+            execution_lock=execution_lock,
         )
         self._batcher.start()
+        self._encode_batcher = DynamicEncodeBatcher(
+            self._policy.encode_frames,
+            self._executor,
+            max_batch_size=self._encode_max_batch_size,
+            max_wait_ms=self._encode_max_wait_ms,
+            max_total_frames=self._encode_max_total_frames,
+            execution_lock=execution_lock,
+        )
+        self._encode_batcher.start()
 
         metadata = {
             **self._policy.metadata,
             "max_batch_size": self._max_batch_size,
             "max_wait_ms": self._max_wait_ms,
             "batch_buckets": self._batch_buckets,
+            "encode_max_batch_size": self._encode_max_batch_size,
+            "encode_max_wait_ms": self._encode_max_wait_ms,
+            "encode_max_total_frames": self._encode_max_total_frames,
         }
         self._metadata = metadata
         try:
@@ -82,8 +104,10 @@ class StatelessBatchedWebsocketPolicyServer:
                 await server.serve_forever()
         finally:
             await self._batcher.close()
+            await self._encode_batcher.close()
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._batcher = None
+            self._encode_batcher = None
             self._executor = None
 
     async def _handler(self, websocket: _server.ServerConnection) -> None:
@@ -139,22 +163,21 @@ class StatelessBatchedWebsocketPolicyServer:
             self._policy.model_fingerprint,
         ):
             raise ValueError("model_fingerprint mismatch")
-        if self._executor is None:
-            raise RuntimeError("JAX executor is not running")
-
-        start_time = time.monotonic()
-        loop = asyncio.get_running_loop()
-        image_emb = await loop.run_in_executor(
-            self._executor,
-            self._policy.encode_frames,
-            request.get("images"),
+        if self._encode_batcher is None:
+            raise RuntimeError("encode batcher is not running")
+        encoded = await self._encode_batcher.submit(request.get("images"))
+        image_emb_dtype = request.get("image_emb_dtype", "float32")
+        if image_emb_dtype not in ("float16", "float32"):
+            raise ValueError("image_emb_dtype must be float16 or float32")
+        image_emb = np.asarray(
+            encoded["image_emb"], dtype=np.dtype(image_emb_dtype)
         )
         return {
             "protocol_version": PROTOCOL_VERSION,
             "request_id": request.get("request_id"),
             "image_emb": image_emb,
             "model_fingerprint": self._policy.model_fingerprint,
-            "encode_time_ms": (time.monotonic() - start_time) * 1000.0,
+            **{key: value for key, value in encoded.items() if key != "image_emb"},
         }
 
 
