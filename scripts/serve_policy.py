@@ -59,7 +59,7 @@ class Args:
 
     serving_mode: Literal["legacy", "stateless-batched"] = "legacy"
     max_batch_size: int = 2
-    max_wait_ms: float = 15.0
+    max_wait_ms: float = 100.0
     max_queue_size: int = 256
     batch_buckets: tuple[int, ...] = (1, 2, 4)
 

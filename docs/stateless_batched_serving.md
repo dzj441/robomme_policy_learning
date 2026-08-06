@@ -19,7 +19,7 @@ python scripts/serve_policy.py \
   --port=8600 \
   --serving-mode=stateless-batched \
   --max-batch-size=2 \
-  --max-wait-ms=20 \
+  --max-wait-ms=100 \
   policy:checkpoint \
   --policy.config=mme_vla_suite \
   --policy.dir=/path/to/checkpoint
