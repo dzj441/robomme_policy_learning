@@ -104,6 +104,83 @@ noise [B, action_horizon, action_dim]
 
 严格 parity 还需要 `legacy_exact_encode=true`。普通 eager 模式会把视觉编码 pad 到固定 frame bucket，以减少 JIT shape 数量；这会改变 BF16 的数值路径。exact 模式不做 padding，并要求 encode batch size 为 1，从而复现 legacy `MemoryBuffer.add_buffer()` 的调用形状。
 
+## 四种 8-GPU 运行方案
+
+以下结果统一使用 seed 7、checkpoint 79999、16 tasks × 50 episodes，共 800 episodes。完整 launcher 位于配套 [robomme-eval-kit](https://github.com/dzj441/robomme-eval-kit/tree/codex/stateless-batched-eval)。
+
+| 方案 | Server / Env | 关键数值路径 | 时间 | Success / SR | 用途 |
+|---|---:|---|---:|---:|---|
+| 原始 legacy | 16 / 16 | stateful、默认 XLA autotune、各 server 独立首次编译 | 平均 1413 s | 370–371 / 46.25–46.375% | 原始基线 |
+| 历史最快 680 秒 | 8 / 32 | stateless、B=1 显式 noise、bucket encode、warm cache | 680 s | 362 / 45.25% | 历史最快，parity 修复前 |
+| 当前最快约 710 秒 | 8 / 32 | legacy B=1 RNG graph、bucket encode、autotune + 隔离预热 | 716 s | 366 / 45.75% | 当前推荐吞吐配置 |
+| deterministic exact | 8 / 32 | legacy B=1 RNG graph、exact encode、autotune=0、隔离预热 | 894 / 912 s | 两次均为 370 / 46.25% | 正式、跨空 cache 可复现 |
+
+### 1. 原始 legacy
+
+```text
+8 GPUs
+2 stateful servers / GPU = 16 servers
+1 env / server = 16 envs
+global_round_robin_v1
+B=1
+history 和 RNG 保存在 server
+保存视频
+默认 XLA autotune，无统一预热
+```
+
+三轮耗时为 1405、1423、1411 秒，成功数为 371、370、370。总 SR 接近，但 episode outcome 两两有 55、65、64 个 flip。
+
+### 2. 历史最快 680 秒
+
+```text
+8 GPUs
+1 stateless server / GPU = 8 servers
+4 envs / GPU = 32 envs
+B=1 / wait=0
+balanced_steal_v1
+eager history encode
+LAZY_HISTORY_ENCODE=false
+bucket encode
+视频关闭，float32 transport，per-GPU NUMA affinity
+warm JAX cache
+```
+
+该历史版本在 B=1 时仍显式生成 per-request noise，然后调用 batched `_sample_actions`。数学语义与 legacy 相同，但 JAX graph 和 BF16 数值路径不同。结果为 680 秒、362/800（45.25%）。这是所有实验中 wall time 最小的一轮，但属于 parity 修复前实现，不是当前 HEAD 的正式入口。
+
+### 3. 当前最快 716 秒
+
+当前 [`run_8gpu_fastest.sh`](https://github.com/dzj441/robomme-eval-kit/blob/codex/stateless-batched-eval/orchestration/run_8gpu_fastest.sh) 保留 680 秒版本的 8 servers / 32 envs、B=1、balanced-steal、eager bucket encode、视频关闭和 NUMA 配置，但将 B=1 改为直接传入 legacy sample key，由 `_sample_actions` 内部生成 noise，并增加隔离预热和 cache marker。
+
+```text
+LAZY_HISTORY_ENCODE=false
+LEGACY_EXACT_ENCODE=false
+MAX_BATCH_SIZE=1
+MAX_WAIT_MS=0
+XLA autotune=开启
+```
+
+结果为 716 秒、366/800（45.75%）。相对历史 680 秒版本慢 36 秒（约 5.3%），增加 4 个 success，SR 提升 0.50 个百分点。两种数值路径产生了不同的轨迹和 episode 长度，因此 36 秒不能全部解释成模型 forward 开销。
+
+### 4. Deterministic exact
+
+正式方案使用 [`run_8gpu_deterministic_parity.sh`](https://github.com/dzj441/robomme-eval-kit/blob/codex/stateless-batched-eval/orchestration/run_8gpu_deterministic_parity.sh)：
+
+```text
+8 servers / 32 envs
+B=1 / wait=0
+balanced_steal_v1
+LAZY_HISTORY_ENCODE=false
+LEGACY_EXACT_ENCODE=true
+encode batch / wait = 1 / 0
+ENCODE_MAX_TOTAL_FRAMES=4096
+SERVER_XLA_FLAGS=--xla_gpu_autotune_level=0
+独立 autotune0 cache + 隔离预热
+```
+
+两个完全独立的空 cache 分别运行 912 秒和 894 秒，均为 370/800（46.25%），且 800 个 episode outcome 完全一致、0 flips。相对 legacy 平均 1413 秒，平均 wall time 降低约 36%，吞吐提升约 1.56×。
+
+四种方案中，三个 stateless 方案均设置 `LAZY_HISTORY_ENCODE=false`。lazy 实验为 681 秒、357/800（44.625%），没有更快且 SR 更低，因此不推荐。
+
 ## legacy episode flip 与确定性预热
 
 三次旧 legacy 完整运行的总 SR 都在 46.25% 左右，但两两分别有 55、65、64 个 episode 翻转，共 92 个 episode 至少翻转一次。为找到首分叉点，新增了两层 opt-in trace：
