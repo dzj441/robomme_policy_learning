@@ -18,8 +18,8 @@ python scripts/serve_policy.py \
   --seed=7 \
   --port=8600 \
   --serving-mode=stateless-batched \
-  --max-batch-size=2 \
-  --max-wait-ms=100 \
+  --max-batch-size=1 \
+  --max-wait-ms=0 \
   policy:checkpoint \
   --policy.config=mme_vla_suite \
   --policy.dir=/path/to/checkpoint
@@ -31,12 +31,21 @@ Legacy serving remains the default. A protocol-v2 client is selected in
 The multi-GPU evaluator lives in the companion eval-kit branch:
 
 ```bash
-NVIDIA_DRIVER_VERSION=550.163.01 \
+ROOT=/path/to/RoboMME \
+POLICY_REPO=/path/to/robomme_policy_learning \
+KIT_ROOT=/path/to/robomme-eval-kit \
+CKPT=/path/to/checkpoint \
 SEED=7 \
 OUT=/path/to/eval_out/stateless_batched \
-bash orchestration/run_8gpu_stateless_batched.sh
+bash orchestration/run_8gpu_fastest.sh
 ```
 
-That launcher runs one model server per GPU and maps two of the 16 evaluation
-shards to each server. Server logs include logical request count, physical
+The fastest configuration measured on the source 8-GPU machine runs one model
+server and four evaluator workers per GPU (32 workers total). Although dynamic
+batching remains available, the environment and history-encoding phases stagger
+requests enough that `max_batch_size=1` and `max_wait_ms=0` were fastest in the
+controlled full benchmark. Server logs include logical request count, physical
 forward count, actual batch size, bucket size, and model latency.
+
+See [`README_zh.md`](../README_zh.md) and the companion eval-kit README for the
+architecture, exact configuration, and full 800-episode results.

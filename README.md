@@ -1,5 +1,7 @@
 # 🚀 MME-VLA Policy Learning and Evaluation
 
+> 中文实验说明：[无状态并行评测的设计、使用方法与 800-episode 实测结果](README_zh.md)
+
 ### [Website](https://robomme.github.io/) | [Paper](https://arxiv.org/abs/2603.04639) | [Benchmark Repo](https://github.com/RoboMME/robomme_benchmark) | [Dataset](https://huggingface.co/datasets/Yinpei/robomme_data_h5) | [Models](https://huggingface.co/Yinpei/mme_vla_suite) | [Leaderboard](https://robomme.github.io/leaderboard.html)
 
 ## 🧭 Outline
