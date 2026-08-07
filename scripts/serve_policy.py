@@ -65,6 +65,8 @@ class Args:
     encode_max_batch_size: int = 1
     encode_max_wait_ms: float = 0.0
     encode_max_total_frames: int = 128
+    legacy_exact_encode: bool = False
+    prewarm_only: bool = False
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
@@ -118,6 +120,8 @@ def create_policy(args: Args):
                     if stateless
                     else None
                 ),
+                max_encode_frames=args.encode_max_total_frames,
+                legacy_exact_encode=args.legacy_exact_encode,
             )
         case Default():
             if args.serving_mode == "stateless-batched":
@@ -130,6 +134,25 @@ def create_policy(args: Args):
 def main(args: Args) -> None:
     policy = create_policy(args)
     policy_metadata = policy.metadata
+
+    if args.prewarm_only:
+        if args.serving_mode != "stateless-batched":
+            raise ValueError("prewarm-only requires stateless-batched serving")
+        if not args.batch_buckets or max(args.batch_buckets) < args.max_batch_size:
+            raise ValueError("batch-buckets must cover max-batch-size")
+        # Compile every bucket reachable by a logical batch no larger than the
+        # configured maximum. For max_batch_size=3 and buckets=(1,2,4), bucket
+        # 4 is reachable and must be warmed even though 4 > max_batch_size.
+        largest_reachable = min(
+            size for size in args.batch_buckets if size >= args.max_batch_size
+        )
+        batch_sizes = tuple(
+            size for size in args.batch_buckets if size <= largest_reachable
+        )
+        logging.info("Prewarming stateless policy batch sizes %s", batch_sizes)
+        policy.warmup(batch_sizes)
+        logging.info("Prewarm complete")
+        return
 
     hostname = socket.gethostname()
     local_ip = socket.gethostbyname(hostname)

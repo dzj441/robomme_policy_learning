@@ -51,6 +51,7 @@ class StatelessMMEVLAPolicy:
         max_position_steps: int = 4096,
         max_encode_frames: int = 128,
         max_inferences_per_episode: int = 256,
+        legacy_exact_encode: bool = False,
     ) -> None:
         self._model = model
         self._seed = seed
@@ -75,6 +76,7 @@ class StatelessMMEVLAPolicy:
         self.max_position_steps = max_position_steps
         self.max_encode_frames = max_encode_frames
         self.max_inferences_per_episode = max_inferences_per_episode
+        self.legacy_exact_encode = legacy_exact_encode
         self.max_history_frames = self.config.budget // (
             self.config.num_views * self.config.token_per_image
         )
@@ -125,8 +127,11 @@ class StatelessMMEVLAPolicy:
             "state_dim": self.config.memory_feature.state.input_dim,
             "max_position_steps": max_position_steps,
             "max_encode_frames": max_encode_frames,
-            "encode_frame_buckets": ENCODE_FRAME_BUCKETS,
+            "encode_frame_buckets": (
+                () if legacy_exact_encode else ENCODE_FRAME_BUCKETS
+            ),
             "max_inferences_per_episode": max_inferences_per_episode,
+            "legacy_exact_encode": legacy_exact_encode,
         }
 
     def _validate_history_config(self) -> None:
@@ -166,8 +171,9 @@ class StatelessMMEVLAPolicy:
             self.state_norm_stats.std + 1e-6
         )
 
-    @staticmethod
-    def _encode_bucket_size(frame_count: int) -> int:
+    def _encode_bucket_size(self, frame_count: int) -> int:
+        if self.legacy_exact_encode:
+            return frame_count
         for bucket in ENCODE_FRAME_BUCKETS:
             if frame_count <= bucket:
                 return bucket
@@ -386,15 +392,28 @@ class StatelessMMEVLAPolicy:
             dtype=np.int32,
         )
         sample_keys = self._sample_keys[jnp.asarray(inference_indices)]
-        noise = self._noise_from_keys(sample_keys)
 
         start_time = time.monotonic()
-        actions = self._sample_actions(
-            jax.random.key(0),
-            observation,
-            noise=noise,
-            **self._sample_kwargs,
-        )
+        if bucket_size == 1:
+            # Preserve the legacy B=1 executable exactly. Supplying an explicit
+            # noise tensor is mathematically equivalent, but changes the JAX
+            # graph enough to move BF16 action values by roughly 1e-3. Those
+            # small differences can flip episodes near a success threshold.
+            # The legacy wrapper passes sample_rng directly and lets
+            # sample_actions create its own (1, horizon, dim) noise tensor.
+            actions = self._sample_actions(
+                sample_keys[0], observation, **self._sample_kwargs
+            )
+        else:
+            # A batch needs one key per logical request so its result cannot
+            # depend on request order or the other members of the batch.
+            noise = self._noise_from_keys(sample_keys)
+            actions = self._sample_actions(
+                jax.random.key(0),
+                observation,
+                noise=noise,
+                **self._sample_kwargs,
+            )
         actions, states = jax.device_get((actions, observation.state))
         infer_time_ms = (time.monotonic() - start_time) * 1000.0
 
@@ -427,3 +446,70 @@ class StatelessMMEVLAPolicy:
             )
             results.append(output)
         return results
+
+    def warmup(self, batch_sizes: Sequence[int] = (1,)) -> None:
+        """Compile serving executables with a fixed synthetic request.
+
+        Run this once in an isolated process before launching parallel servers
+        into a shared persistent JAX cache. That prevents concurrent GPU
+        autotuning from selecting numerically different executables.
+        """
+        batch_sizes = tuple(sorted(set(int(size) for size in batch_sizes)))
+        if not batch_sizes or batch_sizes[0] < 1:
+            raise ValueError("warmup batch sizes must be positive")
+
+        dummy_images = np.zeros((1, 1, 256, 256, 3), dtype=np.uint8)
+        encoded = self.encode_frames(dummy_images)
+        memory_image_emb = np.zeros(
+            (
+                self.max_history_frames,
+                self.config.num_views,
+                self.config.token_per_image,
+                self.config.memory_feature.img.input_dim,
+            ),
+            dtype=np.float32,
+        )
+        memory_image_emb[0] = encoded[0]
+        memory_state = np.zeros(
+            (
+                self.max_history_frames,
+                self.config.memory_feature.state.input_dim,
+            ),
+            dtype=np.float32,
+        )
+        frame_indices = np.zeros((self.max_history_frames,), dtype=np.int32)
+        frame_mask = np.zeros((self.max_history_frames,), dtype=np.bool_)
+        frame_mask[0] = True
+        request = {
+            "protocol_version": PROTOCOL_VERSION,
+            "op": "infer",
+            "request_id": "warmup",
+            "observation/image": dummy_images[0, 0],
+            "observation/wrist_image": dummy_images[0, 0],
+            "observation/state": np.zeros(
+                (self.config.memory_feature.state.input_dim,), dtype=np.float32
+            ),
+            "prompt": "perform the task",
+            "memory": {
+                "image_emb": memory_image_emb,
+                "state": memory_state,
+                "frame_indices": frame_indices,
+                "frame_mask": frame_mask,
+            },
+            "inference_index": 0,
+            "model_fingerprint": self.model_fingerprint,
+        }
+
+        for batch_size in batch_sizes:
+            requests = [
+                {
+                    **request,
+                    "request_id": f"warmup-{batch_size}-{index}",
+                }
+                for index in range(batch_size)
+            ]
+            self.infer_batch(requests, batch_buckets=(batch_size,))
+
+        self.forward_count = 0
+        self.logical_infer_count = 0
+        self.encoded_frame_count = 0

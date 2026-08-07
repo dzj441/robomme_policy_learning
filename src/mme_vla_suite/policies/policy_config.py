@@ -26,6 +26,8 @@ def create_trained_policy(
     norm_stats: dict[str, transforms.NormStats] | None = None,
     stateless: bool = False,
     model_fingerprint: str | None = None,
+    max_encode_frames: int = 128,
+    legacy_exact_encode: bool = False,
 ) -> Any:
     checkpoint_dir = pathlib.Path(checkpoint_dir)
     
@@ -91,6 +93,8 @@ def create_trained_policy(
         return StatelessMMEVLAPolicy(
             model,
             model_fingerprint=model_fingerprint,
+            max_encode_frames=max_encode_frames,
+            legacy_exact_encode=legacy_exact_encode,
             **policy_kwargs,
         )
 

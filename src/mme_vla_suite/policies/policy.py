@@ -1,4 +1,6 @@
 from collections.abc import Sequence
+import os
+from pathlib import Path
 import time
 from typing import Any, TypeAlias
 
@@ -44,8 +46,32 @@ class MME_VLA_Policy:
         
         self.state_norm_stats = norm_stats['state']
         self.use_quantiles = use_quantiles
+
+        trace_dir = os.environ.get("ROBOMME_POLICY_TRACE_DIR", "")
+        self._trace_dir = Path(trace_dir) if trace_dir else None
+        self._trace_label = os.environ.get("ROBOMME_POLICY_TRACE_LABEL", "policy")
+        self._trace_episode_index = -1
+        if self._trace_dir is not None:
+            self._trace_dir.mkdir(parents=True, exist_ok=True)
         
         self.reset()
+
+    def _trace_npz(self, kind: str, index: int, **arrays: Any) -> None:
+        if self._trace_dir is None:
+            return
+        payload = {}
+        for name, value in arrays.items():
+            if value is None:
+                continue
+            array = np.asarray(jax.device_get(value))
+            if str(array.dtype) == "bfloat16":
+                array = array.astype(np.float32)
+            payload[name] = array
+        path = self._trace_dir / (
+            f"{self._trace_label}_episode{self._trace_episode_index:03d}_"
+            f"{kind}{index:03d}.npz"
+        )
+        np.savez(path, **payload)
         
     
     def _prepare_mem_buffer(self):
@@ -86,16 +112,45 @@ class MME_VLA_Policy:
             jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
         )
         self._rng, sample_rng = jax.random.split(self._rng)
+
+        if self._trace_dir is not None:
+            trace_inputs = {
+                "sample_rng": jax.random.key_data(sample_rng),
+                "state": observation.state,
+                "tokenized_prompt": observation.tokenized_prompt,
+                "tokenized_prompt_mask": observation.tokenized_prompt_mask,
+                "static_image_emb": observation.static_image_emb,
+                "static_pos_emb": observation.static_pos_emb,
+                "static_state_emb": observation.static_state_emb,
+                "static_mask": observation.static_mask,
+            }
+            for name, image in observation.images.items():
+                trace_inputs[f"image__{name}"] = image
+            for name, mask in observation.image_masks.items():
+                trace_inputs[f"image_mask__{name}"] = mask
+            self._trace_npz("infer_input", self._trace_infer_index, **trace_inputs)
     
         start_time = time.monotonic()
+        model_actions = self._sample_actions(
+            sample_rng, observation, **self._sample_kwargs
+        )
         outputs = {
             "state": observation.state,
-            "actions": self._sample_actions(sample_rng, observation, **self._sample_kwargs),
+            "actions": model_actions,
         }
         model_time = time.monotonic() - start_time
         outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)      
         outputs = self._output_transform(outputs)
         outputs["infer_time_ms"] = model_time * 1000
+
+        self._trace_npz(
+            "infer_output",
+            self._trace_infer_index,
+            model_actions=model_actions,
+            output_actions=outputs["actions"],
+            output_state=outputs.get("state"),
+        )
+        self._trace_infer_index += 1
         
         return outputs
     
@@ -106,6 +161,9 @@ class MME_VLA_Policy:
         self.step_idx = -1  
         self.exec_start_idx = 0
         self._rng = jax.random.key(self._seed)
+        self._trace_episode_index += 1
+        self._trace_add_index = 0
+        self._trace_infer_index = 0
             
     
     def add_buffer(self, obs: dict) -> None:
@@ -119,6 +177,19 @@ class MME_VLA_Policy:
         step_idx_list = list(range(self.step_idx+1, self.step_idx + len(images) + 1))
         self.mem_buffer.add_buffer(images, states, step_idx_list)
         self.step_idx += len(images)
+        if self._trace_dir is not None:
+            history = self.mem_buffer._history_feats
+            self._trace_npz(
+                "add_buffer",
+                self._trace_add_index,
+                step_indices=np.asarray(step_idx_list, dtype=np.int32),
+                input_images=images,
+                input_states=states,
+                image_emb_4x4=np.stack(
+                    [history[index]["image_emb_4x4"] for index in step_idx_list]
+                ),
+            )
+            self._trace_add_index += 1
 
     def _normalize_state(self, state):
         if self.use_quantiles:

@@ -107,6 +107,13 @@ class StatelessMMEWebsocketClientPolicy(WebsocketClientPolicy):
         self._memory_image_dim = int(metadata["memory_image_dim"])
         self._state_dim = int(metadata["state_dim"])
         self._lazy_history_encode = lazy_history_encode
+        self._legacy_exact_encode = bool(
+            metadata.get("legacy_exact_encode", False)
+        )
+        if self._legacy_exact_encode and lazy_history_encode:
+            raise ValueError(
+                "lazy history encoding is incompatible with legacy-exact encode"
+            )
         if history_transport_dtype not in ("float16", "float32"):
             raise ValueError(
                 "history_transport_dtype must be 'float16' or 'float32'"

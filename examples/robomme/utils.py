@@ -1,10 +1,14 @@
+import hashlib
+import json
 import os
 import numpy as np
 import cv2
 import imageio
 import re
 import collections
-from typing import Tuple, Optional
+import time
+from pathlib import Path
+from typing import Any, Tuple, Optional
 
 
 
@@ -78,6 +82,62 @@ class EpisodeState:
 
     def get_current_obs(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         return self.image_buffer[-1], self.wrist_image_buffer[-1], self.state_buffer[-1]
+
+
+class EpisodeTraceRecorder:
+    """Append-only diagnostic trace for locating rollout divergence.
+
+    The recorder is deliberately opt-in and stores image hashes rather than raw
+    frames. State and action arrays are small enough to retain losslessly in
+    JSON, which lets a comparison tool identify the first differing value.
+    """
+
+    schema_version = 1
+
+    def __init__(
+        self,
+        root: str | Path,
+        task: str,
+        episode_id: int,
+        *,
+        worker_id: int = -1,
+        label: str = "",
+    ) -> None:
+        root = Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_")
+        prefix = f"{safe_label}__" if safe_label else ""
+        self.path = root / (
+            f"{prefix}{task}_ep{episode_id:03d}_worker{worker_id:03d}_"
+            f"pid{os.getpid()}_{time.time_ns()}.jsonl"
+        )
+        self._sequence = 0
+
+    @staticmethod
+    def array(array: Any, *, include_values: bool = False) -> dict[str, Any]:
+        value = np.asarray(array)
+        contiguous = np.ascontiguousarray(value)
+        payload: dict[str, Any] = {
+            "shape": list(contiguous.shape),
+            "dtype": contiguous.dtype.str,
+            "blake2b_128": hashlib.blake2b(
+                contiguous.view(np.uint8), digest_size=16
+            ).hexdigest(),
+        }
+        if include_values:
+            payload["values"] = contiguous.tolist()
+        return payload
+
+    def record(self, event: str, **payload: Any) -> None:
+        row = {
+            "schema_version": self.schema_version,
+            "sequence": self._sequence,
+            "event": event,
+            **payload,
+        }
+        self._sequence += 1
+        with self.path.open("a", encoding="utf-8") as trace_file:
+            trace_file.write(json.dumps(row, separators=(",", ":")) + "\n")
 
 
 

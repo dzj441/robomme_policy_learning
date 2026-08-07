@@ -48,6 +48,10 @@ class StatelessBatchedWebsocketPolicyServer:
         self._encode_max_batch_size = encode_max_batch_size
         self._encode_max_wait_ms = encode_max_wait_ms
         self._encode_max_total_frames = encode_max_total_frames
+        if policy.legacy_exact_encode and encode_max_batch_size != 1:
+            raise ValueError(
+                "legacy-exact encode requires encode_max_batch_size=1"
+            )
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._batcher: DynamicBatcher | None = None
         self._encode_batcher: DynamicEncodeBatcher | None = None
