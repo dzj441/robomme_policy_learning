@@ -416,6 +416,9 @@ def main(config: _config.TrainConfig, tentative_run: bool = False):
     )
 
     infos = []
+    loader_times = []
+    last_log_time = None
+    last_log_step = None
     for step in pbar:
         with sharding.set_mesh(mesh):
             train_state, info, stats = ptrain_step(train_rng, train_state, batch)
@@ -434,23 +437,54 @@ def main(config: _config.TrainConfig, tentative_run: bool = False):
                     pbar.write(f"Recurrent Memory Stats: {stats_dict}")
 
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
+            current_log_time = time.perf_counter()
+            if last_log_time is not None:
+                window_steps = step - last_log_step
+                window_seconds = current_log_time - last_log_time
+                window_steps_per_second = window_steps / window_seconds
+                info_str += (
+                    f", window_s={window_seconds:.3f}, "
+                    f"window_steps_per_s={window_steps_per_second:.4f}"
+                )
+                reduced_info["window_steps_per_s"] = window_steps_per_second
+            if loader_times:
+                loader_array = np.asarray(loader_times, dtype=np.float64)
+                loader_mean = float(loader_array.mean())
+                loader_p95 = float(np.percentile(loader_array, 95))
+                loader_max = float(loader_array.max())
+                info_str += (
+                    f", loader_mean_s={loader_mean:.4f}, "
+                    f"loader_p95_s={loader_p95:.4f}, loader_max_s={loader_max:.4f}"
+                )
+                reduced_info.update(
+                    loader_mean_s=loader_mean,
+                    loader_p95_s=loader_p95,
+                    loader_max_s=loader_max,
+                )
+            last_log_time = current_log_time
+            last_log_step = step
             pbar.write(f"Step {step}: {info_str}")
             wandb.log(reduced_info, step=step)
             infos = []
+            loader_times = []
 
+        loader_start = time.perf_counter()
         batch = next(data_iter)
+        loader_times.append(time.perf_counter() - loader_start)
 
         if tentative_run and step > tentative_run_step:
             print("\n\n\n==========Tentative run completed==========\n\n\n")
             break
 
-        if (
-            step % config.save_interval == 0 and step > start_step
-        ) or step == config.num_train_steps - 1:
+        if (step % config.save_interval == 0 and step > start_step) or (
+            config.save_final_checkpoint and step == config.num_train_steps - 1
+        ):
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
 
+    jax.block_until_ready(train_state)
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()
+    data_loader.close()
 
 
 if __name__ == "__main__":

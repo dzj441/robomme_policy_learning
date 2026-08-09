@@ -1,13 +1,16 @@
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import multiprocessing
 import os
+import tempfile
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 import time
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 import torch
 
@@ -427,26 +430,75 @@ class TorchDataLoader:
                 jax.sharding.PartitionSpec("B"),
             )
         self._num_batches = num_batches
+        self._active_data_iter = None
+        self._closed = False
+        self._thread_data_loader = os.environ.get("ROBOMME_THREAD_DATA_LOADER", "0").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        self._shared_memory_batches = os.environ.get("ROBOMME_SHARED_MEMORY_BATCHES", "0").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if self._shared_memory_batches and framework != "jax":
+            raise ValueError("ROBOMME_SHARED_MEMORY_BATCHES is only supported by the JAX data path")
+        if self._thread_data_loader and self._shared_memory_batches:
+            raise ValueError("ROBOMME_THREAD_DATA_LOADER and ROBOMME_SHARED_MEMORY_BATCHES are mutually exclusive")
+
+        self._batch_shm_tempdir = None
+        if self._shared_memory_batches:
+            shared_root = os.environ.get("ROBOMME_BATCH_SHM_ROOT", "/dev/shm")
+            self._batch_shm_tempdir = tempfile.TemporaryDirectory(
+                prefix=f"robomme-batches-{os.getpid()}-",
+                dir=shared_root,
+            )
+            os.environ["ROBOMME_BATCH_SHM_DIR"] = self._batch_shm_tempdir.name
+
+        sharing_strategy = os.environ.get("ROBOMME_TORCH_SHARING_STRATEGY")
+        if sharing_strategy:
+            torch.multiprocessing.set_sharing_strategy(sharing_strategy)
 
         mp_context = None
         if num_workers > 0:
             mp_context = multiprocessing.get_context("spawn")
 
+        prefetch_factor = None
+        if num_workers > 0:
+            prefetch_factor = int(os.environ.get("ROBOMME_PREFETCH_FACTOR", "2"))
+            if prefetch_factor <= 0:
+                raise ValueError("ROBOMME_PREFETCH_FACTOR must be positive")
+
         generator = torch.Generator()
         generator.manual_seed(seed)
-        self._data_loader = torch.utils.data.DataLoader(
-            typing.cast(torch.utils.data.Dataset, dataset),
-            batch_size=local_batch_size,
-            shuffle=(sampler is None and shuffle),  # Don't shuffle if using sampler
-            sampler=sampler,
-            num_workers=num_workers,
-            multiprocessing_context=mp_context,
-            persistent_workers=num_workers > 0,
-            collate_fn=_collate_fn,
-            worker_init_fn=_worker_init_fn,
-            drop_last=True,
-            generator=generator,
-        )
+        if self._thread_data_loader:
+            if num_workers <= 0:
+                raise ValueError("ROBOMME_THREAD_DATA_LOADER requires num_workers > 0")
+            self._data_loader = _ThreadBatchLoader(
+                typing.cast(torch.utils.data.Dataset, dataset),
+                batch_size=local_batch_size,
+                shuffle=(sampler is None and shuffle),
+                sampler=sampler,
+                num_workers=num_workers,
+                generator=generator,
+                drop_last=True,
+            )
+        else:
+            self._data_loader = torch.utils.data.DataLoader(
+                typing.cast(torch.utils.data.Dataset, dataset),
+                batch_size=local_batch_size,
+                shuffle=(sampler is None and shuffle),  # Don't shuffle if using sampler
+                sampler=sampler,
+                num_workers=num_workers,
+                multiprocessing_context=mp_context,
+                persistent_workers=num_workers > 0,
+                prefetch_factor=prefetch_factor,
+                collate_fn=_collate_fn,
+                worker_init_fn=_worker_init_fn,
+                drop_last=True,
+                generator=generator,
+            )
 
     @property
     def torch_loader(self) -> torch.utils.data.DataLoader:
@@ -456,6 +508,7 @@ class TorchDataLoader:
         num_items = 0
         while True:
             data_iter = iter(self._data_loader)
+            self._active_data_iter = data_iter
             while True:
                 if self._num_batches is not None and num_items >= self._num_batches:
                     return
@@ -464,17 +517,181 @@ class TorchDataLoader:
                 except StopIteration:
                     break  # We've exhausted the dataset. Create a new iterator and start over.
                 num_items += 1
+                if self._shared_memory_batches:
+                    batch = _restore_shared_memory_batch(batch)
                 # For JAX, convert to sharded arrays; for PyTorch, return torch tensors
                 if self._sharding is not None:
                     yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
                 else:
                     yield jax.tree.map(torch.as_tensor, batch)
 
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+
+        if isinstance(self._data_loader, torch.utils.data.DataLoader):
+            iterator = getattr(self._data_loader, "_iterator", None)
+            if iterator is not None:
+                iterator._shutdown_workers()
+                self._data_loader._iterator = None
+        else:
+            active_iter = self._active_data_iter
+            if active_iter is not None and hasattr(active_iter, "close"):
+                active_iter.close()
+            self._data_loader.close()
+        self._active_data_iter = None
+
+        if self._batch_shm_tempdir is not None:
+            self._batch_shm_tempdir.cleanup()
+            self._batch_shm_tempdir = None
+
+
+class _ThreadBatchLoader:
+    """Small map-style loader that parallelizes samples without process IPC."""
+
+    def __init__(
+        self,
+        dataset: torch.utils.data.Dataset,
+        *,
+        batch_size: int,
+        shuffle: bool,
+        sampler: torch.utils.data.Sampler | None,
+        num_workers: int,
+        generator: torch.Generator,
+        drop_last: bool,
+    ):
+        self.dataset = dataset
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.sampler = sampler
+        self.generator = generator
+        self.drop_last = drop_last
+        self._executor = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="robomme-loader")
+
+    def __iter__(self):
+        if self.sampler is not None:
+            sampler = self.sampler
+        elif self.shuffle:
+            sampler = torch.utils.data.RandomSampler(self.dataset, generator=self.generator)
+        else:
+            sampler = torch.utils.data.SequentialSampler(self.dataset)
+        batch_sampler = torch.utils.data.BatchSampler(sampler, self.batch_size, self.drop_last)
+
+        # Match DataLoader's per-iterator generator advance.  RandomSampler is
+        # lazy, so DataLoader consumes this base seed before its first randperm.
+        torch.empty((), dtype=torch.int64).random_(generator=self.generator).item()
+        def load_batch(indices):
+            items = list(self._executor.map(self.dataset.__getitem__, indices))
+            return jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *items)
+
+        # Double-buffer whole batches.  The single producer thread performs
+        # the next batch's sample reads and collation while the caller executes
+        # the current batch on the accelerator.
+        indices_iter = iter(batch_sampler)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="robomme-prefetch") as prefetcher:
+            try:
+                future = prefetcher.submit(load_batch, next(indices_iter))
+            except StopIteration:
+                return
+            while future is not None:
+                batch = future.result()
+                try:
+                    future = prefetcher.submit(load_batch, next(indices_iter))
+                except StopIteration:
+                    future = None
+                yield batch
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
+
+_PACKED_BATCH_KEY = "__robomme_packed_batch__"
+_PACKED_SIZE_KEY = "__robomme_packed_size__"
+_PACKED_SPECS_KEY = "__robomme_packed_specs__"
+_PACKED_TREEDEF_KEY = "__robomme_packed_treedef__"
+
+
+def _pack_shared_memory_batch(items):
+    flattened = [jax.tree_util.tree_flatten(item) for item in items]
+    leaves = [item[0] for item in flattened]
+    treedef = flattened[0][1]
+    if any(item_treedef != treedef for _, item_treedef in flattened[1:]):
+        raise ValueError("Cannot collate items with different pytree structures")
+
+    specs = []
+    offset = 0
+    columns = list(zip(*leaves))
+    for values in columns:
+        arrays = [np.asarray(value) for value in values]
+        first = arrays[0]
+        if any(array.shape != first.shape or array.dtype != first.dtype for array in arrays[1:]):
+            raise ValueError("Cannot collate arrays with different shapes or dtypes")
+        offset = (offset + 63) // 64 * 64
+        shape = (len(arrays), *first.shape)
+        nbytes = int(np.prod(shape, dtype=np.int64)) * first.dtype.itemsize
+        dtype_name = "bfloat16" if first.dtype == ml_dtypes.bfloat16 else first.dtype.str
+        specs.append((offset, nbytes, shape, dtype_name))
+        offset += nbytes
+
+    shared_dir = os.environ.get("ROBOMME_BATCH_SHM_DIR")
+    if not shared_dir:
+        raise RuntimeError("ROBOMME_BATCH_SHM_DIR is required for packed shared-memory batches")
+    file_descriptor, packed_path = tempfile.mkstemp(prefix="batch-", suffix=".bin", dir=shared_dir)
+    try:
+        os.ftruncate(file_descriptor, offset)
+    finally:
+        os.close(file_descriptor)
+    packed_array = np.memmap(packed_path, mode="r+", dtype=np.uint8, shape=(offset,))
+    for values, (leaf_offset, nbytes, shape, dtype_name) in zip(columns, specs):
+        dtype = ml_dtypes.bfloat16 if dtype_name == "bfloat16" else np.dtype(dtype_name)
+        target = np.ndarray(shape, dtype=dtype, buffer=packed_array, offset=leaf_offset)
+        for index, value in enumerate(values):
+            target[index] = np.asarray(value)
+    del packed_array
+
+    return {
+        _PACKED_BATCH_KEY: packed_path,
+        _PACKED_SIZE_KEY: offset,
+        _PACKED_SPECS_KEY: specs,
+        _PACKED_TREEDEF_KEY: treedef,
+    }
+
+
+def _restore_shared_memory_batch(value):
+    if isinstance(value, dict):
+        packed_keys = {_PACKED_BATCH_KEY, _PACKED_SIZE_KEY, _PACKED_SPECS_KEY, _PACKED_TREEDEF_KEY}
+        if set(value) == packed_keys:
+            packed_path = os.path.realpath(value[_PACKED_BATCH_KEY])
+            shared_dir = os.path.realpath(os.environ["ROBOMME_BATCH_SHM_DIR"])
+            if os.path.dirname(packed_path) != shared_dir:
+                raise ValueError(f"Packed batch path is outside the configured shared directory: {packed_path}")
+            packed_size = int(value[_PACKED_SIZE_KEY])
+            if os.path.getsize(packed_path) != packed_size:
+                raise RuntimeError(f"Packed batch size changed before mapping: {packed_path}")
+            packed_array = np.memmap(packed_path, mode="r", dtype=np.uint8, shape=(packed_size,))
+            os.unlink(packed_path)
+            leaves = []
+            for offset, _, shape, dtype_name in value[_PACKED_SPECS_KEY]:
+                dtype = ml_dtypes.bfloat16 if dtype_name == "bfloat16" else np.dtype(dtype_name)
+                leaves.append(np.ndarray(shape, dtype=dtype, buffer=packed_array, offset=offset))
+            return value[_PACKED_TREEDEF_KEY].unflatten(leaves)
+        return {key: _restore_shared_memory_batch(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_restore_shared_memory_batch(item) for item in value)
+    if isinstance(value, list):
+        return [_restore_shared_memory_batch(item) for item in value]
+    if isinstance(value, torch.Tensor):
+        return value.numpy()
+    return value
+
 
 def _collate_fn(items):
     """Collate the batch elements into batched numpy arrays."""
     # Make sure to convert to numpy arrays before stacking since some of the incoming elements
     # may be JAX arrays.
+    if os.environ.get("ROBOMME_SHARED_MEMORY_BATCHES", "0").lower() in {"1", "true", "yes"}:
+        return _pack_shared_memory_batch(items)
     return jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *items)
 
 
@@ -484,6 +701,9 @@ def _worker_init_fn(worker_id: int) -> None:
     # means that this approach will not work for selecting the backend.
     os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
     os.environ["XLA_PYTHON_CLIENT_ALLOCATOR"] = "platform"
+    sharing_strategy = os.environ.get("ROBOMME_TORCH_SHARING_STRATEGY")
+    if sharing_strategy:
+        torch.multiprocessing.set_sharing_strategy(sharing_strategy)
 
 
 class RLDSDataLoader:

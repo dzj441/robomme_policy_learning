@@ -28,7 +28,10 @@ class DataLoaderImpl(DataLoader):
     def __iter__(self):
         for batch in self._data_loader:
             yield HistAugObservation.from_dict(batch), batch["actions"]
-            
+
+    def close(self) -> None:
+        self._data_loader.close()
+
 
 def create_data_loader(
     dataset_path: str,

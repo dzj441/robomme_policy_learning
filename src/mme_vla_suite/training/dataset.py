@@ -11,6 +11,7 @@ import re
 from openpi.training import config as _config
 from openpi.training.data_loader import Dataset
 from mme_vla_suite.shared.mem_buffer import MemoryBuffer, MemoryBufferRecurrent
+from mme_vla_suite.training.frame_sampling_cache import FrameSamplingCache
 import pickle
 
 random.seed(0)
@@ -54,6 +55,20 @@ class RoboMMEDataset(Dataset):
         self.action_horizon = action_horizon
         self.dataset = SampleDataset(dataset_path)
         self.feature_dir = Path(self.dataset.dataset_path) / "features"
+        self.history_io_mode = os.environ.get("ROBOMME_HISTORY_IO_MODE", "per-sample")
+        if self.history_io_mode not in {"per-sample", "persistent", "sequential"}:
+            raise ValueError(
+                "ROBOMME_HISTORY_IO_MODE must be one of "
+                f"per-sample, persistent, or sequential; got {self.history_io_mode!r}"
+            )
+        self.history_io_threads = int(os.environ.get("ROBOMME_HISTORY_IO_THREADS", "0"))
+        if self.history_io_threads < 0:
+            raise ValueError("ROBOMME_HISTORY_IO_THREADS must be non-negative")
+        # Executors cannot be pickled into spawned DataLoader workers.  Create
+        # one lazily in each worker process and reuse it for that worker's
+        # lifetime when the persistent mode is selected.
+        self._history_executor = None
+        self.frame_sampling_cache = None
 
         if self.history_config is not None:
             self.img_emb_dim = self.history_config.memory_feature.img.input_dim
@@ -70,6 +85,20 @@ class RoboMMEDataset(Dataset):
                     state_emb_dim=self.state_emb_dim,
                     token_drop_stride=self.streaming_obs_horizon // 2,
                 )
+                frame_cache_dir = os.environ.get("ROBOMME_FRAME_SAMPLING_CACHE")
+                if frame_cache_dir:
+                    if self.history_config.perceptual_memory.type != "frame_sampling":
+                        raise ValueError(
+                            "ROBOMME_FRAME_SAMPLING_CACHE can only be used with perceptual frame_sampling"
+                        )
+                    self.frame_sampling_cache = FrameSamplingCache(frame_cache_dir)
+                    cache_source = Path(self.frame_sampling_cache.metadata["source_dataset"]).resolve()
+                    if cache_source != Path(self.dataset.dataset_path).resolve():
+                        raise ValueError(
+                            f"Frame cache source {cache_source} does not match dataset "
+                            f"{Path(self.dataset.dataset_path).resolve()}"
+                        )
+                    logger.info("Using packed frame-sampling cache: %s", frame_cache_dir)
             elif self.history_config.representation_type == "recurrent":
                 self.mem_buffer = MemoryBufferRecurrent(
                     num_views=self.num_views,
@@ -92,7 +121,29 @@ class RoboMMEDataset(Dataset):
             self.state_norm_stats = data_config.norm_stats['state']
             self.use_quantiles = data_config.use_quantile_norm
         
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_history_executor"] = None
+        return state
+
+    def _history_max_workers(self, path_count: int) -> int:
+        if self.history_io_threads:
+            return min(self.history_io_threads, max(1, path_count))
+        max_threads = 48 if self.history_config.representation_type == "recurrent" else 36
+        return min(max_threads, max(4, path_count))
+
+    def _get_history_executor(self, max_workers: int) -> ThreadPoolExecutor:
+        if self._history_executor is None:
+            self._history_executor = ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="robomme-history-io",
+            )
+        return self._history_executor
+
     def _gather_history_feat(self, indices_to_load: list[int], epis_idx: int):
+        if self.frame_sampling_cache is not None:
+            return self.frame_sampling_cache.gather_history_dict(epis_idx, indices_to_load)
+
         history_feats = {}
         history_paths = []
         for idx in indices_to_load:
@@ -101,22 +152,31 @@ class RoboMMEDataset(Dataset):
                 os.path.join(self.feature_dir, f"episode_{epis_idx}", f"token_emb_{idx}.npy")
             )
         
-        if self.history_config.representation_type == "recurrent":
-            # load_vector_fn = load_vector_file_lru4096 if self.use_lru else load_vector_file
-            load_vector_fn = load_vector_file
-            max_workers = min(48, max(4, len(history_paths)))
+        if self.history_io_mode == "sequential":
+            for path, idx in zip(history_paths, indices_to_load):
+                np_dict, idx = load_vector_file(path, idx)
+                history_feats[idx] = np_dict
+            return history_feats
+
+        max_workers = self._history_max_workers(len(history_paths))
+        if self.history_io_mode == "persistent":
+            executor = self._get_history_executor(max_workers)
+            should_shutdown = False
         else:
-            # load_vector_fn = load_vector_file_lru1024 if self.use_lru else load_vector_file
-            load_vector_fn = load_vector_file
-            max_workers = min(36, max(4, len(history_paths)))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            executor = ThreadPoolExecutor(max_workers=max_workers)
+            should_shutdown = True
+
+        try:
             future_to_path = {
-                executor.submit(load_vector_fn, path, idx): path
+                executor.submit(load_vector_file, path, idx): path
                 for path, idx in zip(history_paths, indices_to_load)
             }
             for future in as_completed(future_to_path):
                 np_dict, idx = future.result()
                 history_feats[idx] = np_dict
+        finally:
+            if should_shutdown:
+                executor.shutdown()
         return history_feats
     
     
