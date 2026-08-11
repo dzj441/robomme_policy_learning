@@ -395,7 +395,10 @@ class HistoryPi0(BaseModel):
     def embed_memory(self, obs: HistAugObservation):
         if self.representation_type == "perceptual":
             tokens, _, stats = self.mem_encoder(
-                obs.static_image_emb, obs.static_pos_emb, obs.static_state_emb
+                obs.static_image_emb,
+                obs.static_pos_emb,
+                obs.static_state_emb,
+                obs.static_mask,
             )
             input_mask = obs.static_mask
             ar_mask = [False] * tokens.shape[1]
