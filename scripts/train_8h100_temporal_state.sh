@@ -12,6 +12,14 @@ MODULE_CONFIG="perceptual-temporal-state-modul"
 FULL_EXP_NAME="${EXP_NAME:-${MODULE_CONFIG}_8h100_b64_fastio_seed42}"
 PREFLIGHT_ROOT="${TEMPORAL_PREFLIGHT_ROOT:-/tmp/robomme-temporal-state-preflight}"
 
+# train_8h100.sh resolves the checkpoint directory before it opens the log.
+# On a fresh H100 node the node-local parent does not exist yet, and
+# `readlink -f` therefore exits before any diagnostic reaches the run log.
+mkdir -p \
+    "${PREFLIGHT_ROOT}/ckpts" \
+    "${PREFLIGHT_ROOT}/logs" \
+    "${PREFLIGHT_ROOT}/wandb"
+
 echo "Running temporal-state preflight before full training."
 MME_VLA_TYPE="${MODULE_CONFIG}" \
 EXP_NAME="${FULL_EXP_NAME}_preflight" \
