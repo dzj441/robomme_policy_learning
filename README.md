@@ -2,6 +2,10 @@
 
 ### [Website](https://robomme.github.io/) | [Paper](https://arxiv.org/abs/2603.04639) | [Benchmark Repo](https://github.com/RoboMME/robomme_benchmark) | [Dataset](https://huggingface.co/datasets/Yinpei/robomme_data_h5) | [Models](https://huggingface.co/Yinpei/mme_vla_suite) | [Leaderboard](https://robomme.github.io/leaderboard.html)
 
+> This experimental branch contains the State-aware Temporal Frame Mixer and
+> the reproducible 8×H100 training launcher. See the
+> [Chinese implementation and cluster handoff](docs/temporal_state_memory.zh-CN.md).
+
 ## 🧭 Outline
 
 - [Updates](https://github.com/RoboMME/robomme_policy_learning?tab=readme-ov-file#%EF%B8%8F-updates)
