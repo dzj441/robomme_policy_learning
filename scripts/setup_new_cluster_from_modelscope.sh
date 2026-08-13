@@ -100,14 +100,18 @@ if [[ "${MODE}" != "link-only" ]]; then
 fi
 
 SUPPLEMENT_DIR="${BUNDLE_DIR}/accelerated_training"
-if [[ ! -f "${SUPPLEMENT_DIR}/SHA256SUMS" ]]; then
+FRAME_CACHE_SOURCE="${SUPPLEMENT_DIR}/frame_sampling_history_v1"
+PALIGEMMA_SOURCE="${SUPPLEMENT_DIR}/openpi_data/big_vision/paligemma_tokenizer.model"
+PALIGEMMA_SHA256="8986bb4f423f07f8c7f70d0dbe3526fb2316056c17bae71b1ea975e77a168fc6"
+if [[ ! -f "${FRAME_CACHE_SOURCE}/SHA256SUMS" || ! -f "${PALIGEMMA_SOURCE}" ]]; then
     echo "Accelerated supplement is missing: ${SUPPLEMENT_DIR}" >&2
     exit 1
 fi
 
 if [[ "${VERIFY_SUPPLEMENT}" == "1" ]]; then
-    echo "Verifying accelerated supplement."
-    (cd "${SUPPLEMENT_DIR}" && sha256sum -c SHA256SUMS)
+    echo "Verifying frame cache and PaliGemma tokenizer."
+    (cd "${FRAME_CACHE_SOURCE}" && sha256sum -c SHA256SUMS)
+    printf '%s  %s\n' "${PALIGEMMA_SHA256}" "${PALIGEMMA_SOURCE}" | sha256sum -c -
 fi
 if [[ "${VERIFY_BASE}" == "1" ]]; then
     echo "Verifying full base bundle (this reads hundreds of GiB)."
@@ -170,7 +174,7 @@ fi
 
 reconstruct_frame_cache() {
     local source_dir parts expected_size actual_size temporary
-    source_dir="${SUPPLEMENT_DIR}/frame_sampling_history_v1"
+    source_dir="${FRAME_CACHE_SOURCE}"
     parts="${source_dir}/image_emb_4x4.bf16.parts"
     expected_size=50390433792
     mkdir -p "${FRAME_CACHE_DIR}"
@@ -183,6 +187,23 @@ reconstruct_frame_cache() {
         fi
         cp -p "${source_dir}/${name}" "${FRAME_CACHE_DIR}/${name}"
     done
+
+    # The cache stores an absolute source path only as a safety guard. Rewrite
+    # the installed copy after transport verification so a fresh cluster does
+    # not fail merely because its data disk has a different mount point.
+    python3 - "${FRAME_CACHE_DIR}/metadata.json" "${DATASET_PATH}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+metadata_path = Path(sys.argv[1])
+dataset_path = Path(sys.argv[2]).resolve()
+metadata = json.loads(metadata_path.read_text())
+metadata["source_dataset"] = str(dataset_path)
+temporary = metadata_path.with_suffix(".json.tmp")
+temporary.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+temporary.replace(metadata_path)
+PY
 
     actual_size="$(stat -c '%s' "${FRAME_CACHE_DIR}/image_emb_4x4.bf16" 2>/dev/null || echo 0)"
     if [[ "${actual_size}" != "${expected_size}" ]]; then
@@ -241,17 +262,8 @@ safe_link "${BUNDLE_DIR}/checkpoints/pi05_base" \
     "${OPENPI_DATA_HOME}/openpi-assets/checkpoints/pi05_base"
 safe_link "${SUPPLEMENT_DIR}/openpi_data/big_vision" \
     "${OPENPI_DATA_HOME}/big_vision"
-safe_link "${SUPPLEMENT_DIR}/openpi_data/pi05_vision_encoder" \
-    "${OPENPI_DATA_HOME}/pi05_vision_encoder"
 safe_link "${BUNDLE_DIR}/training_assets/mme_vla_suite/robomme/norm_stats.json" \
     "${TRAINING_RUNS_ROOT}/assets/mme_vla_suite/robomme/norm_stats.json"
-
-for experiment in \
-    perceptual-framesamp-modul_8h100_b64_fastio_seed42 \
-    perceptual-temporal-state-modul_8h100_b64_fastio_seed42; do
-    safe_link "${SUPPLEMENT_DIR}/checkpoints/mme_vla_suite/${experiment}" \
-        "${TRAINING_RUNS_ROOT}/ckpts/mme_vla_suite/${experiment}"
-done
 
 safe_link "${DATASET_PATH}" "${POLICY_REPO}/data/robomme_preprocessed_data"
 safe_link "${OPENPI_DATA_HOME}" "${POLICY_REPO}/openpi_data"
