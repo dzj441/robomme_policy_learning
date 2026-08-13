@@ -52,7 +52,7 @@ esac
 
 cd "${REPO_ROOT}"
 
-MME_VLA_TYPE="perceptual-framesamp-modul"
+MME_VLA_TYPE="${MME_VLA_TYPE:-perceptual-framesamp-modul}"
 BATCH_SIZE="${BATCH_SIZE:-64}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 FSDP_DEVICES="${FSDP_DEVICES:-8}"
