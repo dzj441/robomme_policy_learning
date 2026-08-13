@@ -33,7 +33,7 @@ memmap cache、worker 到训练主进程的共享内存 batch IPC、真正的 80
 Temporal/State 参数树。因此只恢复原始 `data/features` 还不够。
 
 公开包 `dzjjzd/robomme-minimal-train-bundle` 现在分为两部分：根目录是原始
-训练数据、π0.5 base 和 norm stats；`accelerated_training/` 是 48 GiB frame
+训练数据、π0.5 base 和 norm stats；约 70 GiB 的 `accelerated_training/` 是 48 GiB frame
 cache、离线 tokenizer/SigLIP 资产，以及 FastIO/Temporal-State 两个最终
 79999 checkpoint。明确不包含失败的约 932 GiB current-image SigLIP cache、
 Anchor/Recent、日志和中间 checkpoint。
