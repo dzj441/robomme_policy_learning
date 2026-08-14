@@ -26,45 +26,8 @@ Temporal/State 额外执行：
 
 ## 8×H100 训练
 
-### 新集群从公开 ModelScope 包恢复
-
-训练代码相对上游不是只有配置修改：当前分支新增了连续 frame-history
-memmap cache、worker 到训练主进程的共享内存 batch IPC、真正的 80k 入口和
-Temporal/State 参数树。因此只恢复原始 `data/features` 还不够。
-
-公开包 `dzjjzd/robomme-minimal-train-bundle` 现在分为两部分：根目录是原始
-压缩训练数据、π0.5 base 和 norm stats；约 47 GiB 的
-`accelerated_training/` 是 frame cache 和 4 MiB 离线 tokenizer。新机器本地
-解压旧包即可，不上传约 638 GiB 的解压副本。独立 SigLIP encoder、已训练的
-79999 checkpoint、失败的约 932 GiB current-image SigLIP cache、Anchor/Recent、
-日志和中间 checkpoint 都不是从 π0.5 base 开始训练的依赖，因此不在补充包中。
-
-```bash
-git clone --branch experiment/temporal-state-memory \
-  https://github.com/dzj441/robomme_policy_learning.git RoboMME_policy
-cd RoboMME_policy
-
-# 仓库为公开下载；脚本会自行 unset notebook 的 HTTP(S)/ALL proxy。
-INSTALL_ROOT=/data/robomme_training \
-POLICY_REPO="$PWD" \
-bash scripts/setup_new_cluster_from_modelscope.sh
-```
-
-若已有旧版 343 GiB bundle 和解压数据，只补新增资产：
-
-```bash
-INSTALL_ROOT=/data/robomme_training \
-BUNDLE_DIR=/data/robomme-minimal-train-bundle \
-DATASET_PATH=/data/robomme_preprocessed_data \
-MODE=accelerated-only EXTRACT_DATA=0 \
-bash scripts/setup_new_cluster_from_modelscope.sh
-```
-
-大 memmap 在 ModelScope 中拆成 12 个传输块以支持并发、断点下载。脚本先用
-`accelerated_training/frame_sampling_history_v1/SHA256SUMS` 校验，再按字典序无损拼回
-`image_emb_4x4.bf16` 并检查精确字节数，同时把 cache metadata 的
-`source_dataset` 改为新机器实际路径。可设置
-`REMOVE_TRANSPORT_PARTS=1`，在重建后删除 48 GiB transport parts。
+已有开发机补 cache 和三个仓库的分支交接统一见
+[`robomme_benchmark/DEV_MACHINE_SETUP.zh-CN.md`](https://github.com/dzj441/robomme_benchmark/blob/feature/shared-h100-command-bridge/DEV_MACHINE_SETUP.zh-CN.md)。
 
 需要准备：
 
